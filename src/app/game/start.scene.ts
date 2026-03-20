@@ -157,6 +157,8 @@ export class StartScene extends Phaser.Scene {
     this.load.audio('sfx-reload',        [S + '88289__s_dij__whisk_reload_03.wav']);
     this.load.audio('sfx-melee-hit',     [S + '264062__paul368__melee-weapon-hit-with-male-moan-body-fall.wav']);
     this.load.audio('sfx-explosion',     [S + '234305__paulnorthyorks__gunshot.wav']);
+    // Boss shockwave (same asset as explosion by default — replace file to customize)
+    this.load.audio('sfx-boss-shockwave', [S + '234305__paulnorthyorks__gunshot.wav']);
     this.load.audio('sfx-enemy-death',   [S + '506584__mrthenoronha__kill-enemy-5-8-bit.wav']);
     this.load.audio('sfx-player-damage', [S + '731505__soundbitersfx__npcplayer-damage-grunts-male.wav']);
     this.load.audio('sfx-pickup',        [S + '470428__erokia__menu-ui-click-15.wav']);

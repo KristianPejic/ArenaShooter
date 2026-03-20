@@ -85,6 +85,10 @@ interface Enemy extends Phaser.GameObjects.Container {
   isCharging: boolean;
   chargeTimer: number;
   chargeCooldown: number;
+  // grapple stun
+  stunUntil: number;
+  // boss shockwave ability
+  bossShockCd: number;
 }
 
 interface GrenadeData {
@@ -104,6 +108,26 @@ interface Supply extends Phaser.GameObjects.Container {
 const PLAYER_RADIUS = 20;
 const ENEMY_RADIUS  = 20;
 const SUPPLY_RADIUS = 14;
+/** Kill zone below stage — deep enough to grapple under main platform */
+const VOID_KILL_Y = 600;
+
+// ─── Brawlhalla-style movement constants ───────────────────────────────────
+const BASE_GRAVITY_Y         = 800;
+const FAST_FALL_GRAVITY_MULT = 2.5;
+const FAST_FALL_MAX_VY       = 1200;
+const AIR_FRICTION           = 0.92;
+const WALK_SPEED             = 260;
+const WALL_SLIDE_SPEED       = 100;
+const WALL_JUMP_VX           = 420;
+const WALL_JUMP_VY           = -550;
+const BRAWL_CAM_ZOOM_MIN     = 0.85;
+const BRAWL_CAM_ZOOM_MAX     = 1.1;
+
+// ─── Weapon weight: speed multiplier per weapon ────────────────────────────
+const WEAPON_SPEED_MULT: Record<string, number> = {
+  pistol: 1.05, smg: 1.0, ak: 0.92, sniper: 0.85, shotgun: 0.92,
+  knife: 1.05, axe: 0.90, hammer: 0.85,
+};
 
 // Trim long sounds — play only first N seconds via Phaser markers
 const SOUND_TRIM: Record<string, number> = {
@@ -111,6 +135,7 @@ const SOUND_TRIM: Record<string, number> = {
   'sfx-gun-smg':       0.15,   // short burst (file ~2s, rapid fire)
   'sfx-gun-ak':       0.12,   // short burst (file ~4s)
   'sfx-melee-hit':    0.45,   // hit impact (file has long body-fall)
+  'sfx-boss-shockwave': 0.55,
 };
 const CHAR_SCALE    = 0.9;   // scale for 256×256 character frames
 // Origin Y puts character body-centre on the Container origin (calc: 1432/2048)
@@ -205,6 +230,44 @@ export class GameScene extends Phaser.Scene {
   private jumpBufferTimer           = -9999;  // last time jump was pressed
   private readonly JUMP_BUFFER_DURATION = 150; // ms before landing that still jumps
 
+  // ── Brawlhalla-style movement state ──────────────────────────────────────
+  private isFastFalling  = false;
+  private isWallSliding  = false;
+  private wallSlideDir   = 0;   // 1 = right wall, -1 = left wall
+  private cameraTarget!: Phaser.GameObjects.Rectangle;
+
+  // ── Grappling hook state (Advanced Physics Hook) ─────────────────────────
+  private isGrappling        = false;
+  private grappleLine:       Phaser.GameObjects.Graphics | null = null;
+  private grappleTarget      = { x: 0, y: 0 };
+  private grappleTargetEnemy: Enemy | null = null;
+  private grappleProgress    = 0;
+  private grappleRopeLength  = 0;
+  private grappleVelX        = 0;
+  private grappleVelY        = 0;
+  private readonly GRAPPLE_SPEED       = 1200;
+  private readonly GRAPPLE_MAX_DIST    = 500;
+  private readonly GRAPPLE_COOLDOWN   = 800;
+  private readonly GRAPPLE_SPRING_K    = 0.35;
+  private readonly GRAPPLE_DAMPING    = 0.88;
+  private readonly GRAPPLE_SWING_FORCE = 420;
+  private readonly GRAPPLE_ENEMY_PULL  = 380;
+  private readonly GRAPPLE_STUN_MS    = 700;
+  private lastGrappleTime    = -9999;
+  /** True when hook latched to terrain (Tarzan swing toward ledge) */
+  private grappleTarzan      = false;
+
+  // ── Wall-Walking (Sticky Terrain) ──────────────────────────────────────
+  private isWallWalking     = false;
+  private wallWalkDir       = 0;  // 1 = right wall, -1 = left wall
+  private wallWalkTimer     = 0;
+  private readonly WALL_WALK_DURATION = 600;  // ms of wall-run before detaching
+  private readonly WALL_WALK_SPEED    = 200;  // vertical speed during wall-run
+
+  // ── Ghosting after-image ─────────────────────────────────────────────────
+  private lastGhostTime     = 0;
+  private readonly GHOST_INTERVAL = 50;
+
   // ── Hit pause (Dead Cells-style) ──────────────────────────────────────────
   private isHitPausing = false;
 
@@ -240,7 +303,7 @@ export class GameScene extends Phaser.Scene {
     maxHealth:       100,
     damageMulti:     1.0,
     fireRateMulti:   1.0,
-    maxJumps:        2,
+    maxJumps:        3,
     buffs:           [] as SupplyType[],
     invincibleUntil: 0,   // timestamp; contact damage blocked until this time
   };
@@ -292,16 +355,20 @@ export class GameScene extends Phaser.Scene {
   private supplySpawnTimer    = 0;
   private supplySpawnInterval = 10000;
 
-  // platform spawn points (x, y) for supplies
+  // platform spawn points (x, y) for supplies — matches Brawlhalla-style layout
   private readonly platformPoints = [
-    { x: 200, y: 460 }, { x: 450, y: 400 }, { x: 700, y: 340 },
-    { x: 950, y: 420 }, { x: 100, y: 300 }, { x: 350, y: 250 },
-    { x: 600, y: 200 }, { x: 850, y: 260 }, { x: 500, y: 140 },
-    { x: 750, y: 120 }, { x: 300, y: 530 }, { x: 900, y: 530 },
+    { x: 500, y: 500 }, { x: 700, y: 500 }, { x: 250, y: 380 },
+    { x: 600, y: 360 }, { x: 950, y: 380 }, { x: 400, y: 240 },
+    { x: 800, y: 240 }, { x: 600, y: 130 }, { x: 80, y: 320 },
+    { x: 1120, y: 320 },
   ];
 
   // UI elements
   private healthBar!:   Phaser.GameObjects.Rectangle;
+  /** Horde-only: boss shockwave telegraph under HP */
+  private bossShockWarnBg!:   Phaser.GameObjects.Rectangle;
+  private bossShockWarnFill!: Phaser.GameObjects.Rectangle;
+  private bossShockWarnTxt!:  Phaser.GameObjects.Text;
   private scoreText!:   Phaser.GameObjects.Text;
   private killsText!:   Phaser.GameObjects.Text;
   private waveText!:    Phaser.GameObjects.Text;
@@ -454,6 +521,18 @@ export class GameScene extends Phaser.Scene {
     this.isHitPausing     = false;
     this.killStreak       = 0;
     this.lastKillTime     = -9999;
+    this.isFastFalling    = false;
+    this.isWallSliding    = false;
+    this.wallSlideDir     = 0;
+    this.isGrappling      = false;
+    this.grappleTargetEnemy = null;
+    this.grappleLine?.destroy();
+    this.grappleLine      = null;
+    this.lastGrappleTime   = -9999;
+    this.grappleTarzan     = false;
+    this.isWallWalking     = false;
+    this.wallWalkDir       = 0;
+    this.wallWalkTimer     = 0;
 
     // ── Overdrive ──
     this.powerCharge      = 0;
@@ -498,7 +577,7 @@ export class GameScene extends Phaser.Scene {
     this.stats = {
       health: 100, maxHealth: 100,
       damageMulti: 1.0, fireRateMulti: 1.0,
-      maxJumps: 2, buffs: [],
+      maxJumps: 3, buffs: [],
       invincibleUntil: 0,
     };
     this.jumpCount = 0; this.droppingThrough = false;
@@ -609,23 +688,30 @@ export class GameScene extends Phaser.Scene {
     this.groundGroup   = this.physics.add.staticGroup();
     this.platformGroup = this.physics.add.staticGroup();
 
-    const ground = this.add.rectangle(this.GAME_W, this.GAME_H - 16, this.GAME_W * 2, 32, 0x16213e);
-    this.physics.add.existing(ground, true);
-    this.groundGroup.add(ground);
-    this.add.rectangle(this.GAME_W, this.GAME_H - 32, this.GAME_W * 2, 4, 0xe94560);
-
-    const pd = [
-      { x: 200,  y: 460, w: 180 }, { x: 450,  y: 400, w: 160 }, { x: 700,  y: 340, w: 200 },
-      { x: 950,  y: 420, w: 160 }, { x: 1150, y: 360, w: 140 }, { x: 100,  y: 300, w: 120 },
-      { x: 350,  y: 250, w: 140 }, { x: 600,  y: 200, w: 120 }, { x: 850,  y: 260, w: 160 },
-      { x: 1050, y: 200, w: 120 }, { x: 1200, y: 300, w: 100 }, { x: 500,  y: 140, w: 100 },
-      { x: 750,  y: 120, w: 120 },
+    // Brawlhalla-style: NO solid ground — all platforms are floating & one-way.
+    // A main stage platform sits near the bottom; you can fall off the edges.
+    const STAGE: Array<{ x: number; y: number; w: number; main?: boolean }> = [
+      // Main stage (wide central platform)
+      { x: 600,  y: 520, w: 2000, main: true },
+      // Mid-tier platforms
+      { x: 250,  y: 400, w: 180 }, { x: 600,  y: 380, w: 200 }, { x: 950,  y: 400, w: 180 },
+      // Upper platforms
+      { x: 400,  y: 260, w: 160 }, { x: 800,  y: 260, w: 160 },
+      // Top platform
+      { x: 600,  y: 150, w: 140 },
+      // Side ledges (narrow, reward risky play)
+      { x: 80,   y: 340, w: 100 }, { x: 1120, y: 340, w: 100 },
     ];
-    pd.forEach(p => {
-      const plat = this.add.rectangle(p.x, p.y, p.w, 16, 0x16213e);
+
+    STAGE.forEach(p => {
+      const thickness = p.main ? 20 : 14;
+      const plat = this.add.rectangle(p.x, p.y, p.w, thickness, 0x16213e);
+      if (p.main) plat.setData('isMain', true);
       this.physics.add.existing(plat, true);
       this.platformGroup.add(plat);
-      this.add.rectangle(p.x, p.y - 8, p.w, 3, 0xe94560);
+      // Accent stripe
+      const stripeColor = p.main ? 0xe94560 : 0x4a6fa5;
+      this.add.rectangle(p.x, p.y - thickness / 2 - 1, p.w, 3, stripeColor);
     });
   }
 
@@ -638,7 +724,7 @@ export class GameScene extends Phaser.Scene {
     const eyeColor = this.champEyeColor || prefs.eyeColor;
     const spKey    = this.champSpriteKey;
 
-    this.player = this.add.container(200, 400);
+    this.player = this.add.container(500, 400);
     this.playerSprite = this.add.sprite(0, 0, `${spKey}-idle-0`);
     this.playerSprite.setOrigin(0.5, CHAR_ORIGIN_Y).setScale(CHAR_SCALE);
     this.playerSprite.setTint(bodyTint);
@@ -665,11 +751,10 @@ export class GameScene extends Phaser.Scene {
 
     this.physics.add.existing(this.player);
     this.playerBody = this.player.body as Phaser.Physics.Arcade.Body;
-    // offsetY=-2 shifts the circle down so its bottom aligns with the sprite's feet
     this.playerBody.setCircle(PLAYER_RADIUS, -PLAYER_RADIUS, -2);
-    this.playerBody.setGravityY(300);
-    this.playerBody.setMaxVelocityX(280);
-    this.playerBody.setCollideWorldBounds(true);
+    this.playerBody.setGravityY(BASE_GRAVITY_Y);
+    this.playerBody.setMaxVelocity(WALK_SPEED + 20, 900);
+    this.playerBody.setCollideWorldBounds(false);
   }
 
   private createPlayer2(): void {
@@ -684,9 +769,9 @@ export class GameScene extends Phaser.Scene {
     this.physics.add.existing(p2);
     const body = p2.body as Phaser.Physics.Arcade.Body;
     body.setCircle(PLAYER_RADIUS, -PLAYER_RADIUS, -2);
-    body.setGravityY(300);
-    body.setMaxVelocityX(280);
-    body.setCollideWorldBounds(true);
+    body.setGravityY(BASE_GRAVITY_Y);
+    body.setMaxVelocity(WALK_SPEED + 20, 900);
+    body.setCollideWorldBounds(false);
     this.player2 = p2;
     this.player2Body = body;
     this.player2Sprite = spr;
@@ -727,17 +812,22 @@ export class GameScene extends Phaser.Scene {
     const sp = this.champSpriteKey;
 
     let key: string;
-    if (this.isSliding)            key = `${sp}-roll`;
-    else if (!onGround && vy < 0)  key = `${sp}-jumpStart`;
-    else if (!onGround && vy >= 0) key = `${sp}-fall`;
-    else if (vx > 20)              key = `${sp}-walk`;
-    else                           key = `${sp}-idle`;
+    if (this.isSliding)              key = `${sp}-roll`;
+    else if (this.isWallSliding)     key = `${sp}-fall`;
+    else if (!onGround && vy < 0)    key = `${sp}-jumpStart`;
+    else if (!onGround && vy >= 0)   key = `${sp}-fall`;
+    else if (vx > 20)                key = `${sp}-walk`;
+    else                             key = `${sp}-idle`;
 
     if (this.playerSprite.anims.currentAnim?.key !== key) {
       this.playerSprite.play(key);
     }
-    // Flip to face aim direction
-    this.playerSprite.setFlipX(!this.facingRight);
+    // When wall-sliding, face away from the wall (toward jump direction)
+    if (this.isWallSliding) {
+      this.playerSprite.setFlipX(this.wallSlideDir > 0);
+    } else {
+      this.playerSprite.setFlipX(!this.facingRight);
+    }
   }
 
   // ── VFX helpers ────────────────────────────────────────────────────────────
@@ -765,15 +855,16 @@ export class GameScene extends Phaser.Scene {
     this.vfxCount = Math.max(0, this.vfxCount - 1);
   }
 
-  private playSound(key: string, opts?: { volume?: number }): void {
+  private playSound(key: string, opts?: { volume?: number; rate?: number }): void {
     try {
       if (!this.cache.audio.exists(key)) return;
-      const vol = opts?.volume ?? 1;
+      const vol  = opts?.volume ?? 1;
+      const rate = opts?.rate ?? 1;
       const trim = SOUND_TRIM[key];
       if (trim != null) {
-        this.sound.play(key, { name: 'trim', start: 0, duration: trim, config: { volume: vol } });
+        this.sound.play(key, { name: 'trim', start: 0, duration: trim, config: { volume: vol, rate } });
       } else {
-        this.sound.play(key, { volume: vol });
+        this.sound.play(key, { volume: vol, rate });
       }
     } catch { /* ignore */ }
   }
@@ -895,6 +986,16 @@ export class GameScene extends Phaser.Scene {
     this.add.rectangle(120, 28, 202, 20).setScrollFactor(0).setDepth(D).setStrokeStyle(2, 0xffffff);
     this.add.text(20, 20, 'HP', { fontSize: '14px', color: '#ffffff', fontStyle: 'bold' }).setScrollFactor(0).setDepth(D);
 
+    // Boss shockwave telegraph (horde only — hidden until a boss is charging shock)
+    this.bossShockWarnBg = this.add.rectangle(120, 42, 200, 10, 0x1a0518, 0.92)
+      .setStrokeStyle(1, 0xaa3366).setScrollFactor(0).setDepth(D).setVisible(false);
+    this.bossShockWarnFill = this.add.rectangle(20, 42, 2, 6, 0xff3366, 1)
+      .setOrigin(0, 0.5).setScrollFactor(0).setDepth(D + 1).setVisible(false);
+    this.bossShockWarnTxt = this.add.text(120, 42, '⚠ BOSS SHOCKWAVE', {
+      fontSize: '11px', color: '#ffaaccee', fontStyle: 'bold',
+      stroke: '#000000', strokeThickness: 3,
+    }).setScrollFactor(0).setDepth(D + 2).setOrigin(0.5, 0.5).setVisible(false);
+
     this.scoreText = this.add.text(20, 52, 'Score: 0', { fontSize: '15px', color: '#ffd700', fontStyle: 'bold' }).setScrollFactor(0).setDepth(D);
     this.killsText = this.add.text(20, 73, 'Kills: 0',  { fontSize: '13px', color: '#ffffff' }).setScrollFactor(0).setDepth(D);
     this.waveText  = this.add.text(20, 92, 'Wave: 1',   { fontSize: '13px', color: '#00ffff' }).setScrollFactor(0).setDepth(D);
@@ -907,7 +1008,7 @@ export class GameScene extends Phaser.Scene {
       this.scoreText.setVisible(false);
       this.killsText.setVisible(false);
       this.waveText.setVisible(false);
-      this.add.text(W / 2, 52, 'P1: WASD + Mouse  |  P2: Arrows + M', {
+      this.add.text(W / 2, 52, 'P1: WASD + Mouse  |  P2: Arrows + M  |  Right-click: Grapple', {
         fontSize: '11px', color: '#666688',
       }).setScrollFactor(0).setDepth(D).setOrigin(0.5);
     }
@@ -939,8 +1040,8 @@ export class GameScene extends Phaser.Scene {
     }).setScrollFactor(0).setDepth(D).setOrigin(0.5, 0).setAlpha(0);
 
     this.add.text(W / 2, this.GAME_H - 6,
-      'WASD: Move  |  W/Space: Jump  |  S: Drop/FastFall  |  Double-tap A/D: Slide  |  1-5: Weapons  |  R: Reload  |  G: Grenade  |  Q: Overdrive',
-      { fontSize: '10px', color: '#444444' }
+      'WASD  |  W: Jump/WallRun  |  S: FastFall  |  RMB: Grapple  |  Dash  |  1-5  |  R/G/Q  |  Boss: pink bar under HP = shock incoming',
+      { fontSize: '9px', color: '#444444' }
     ).setScrollFactor(0).setDepth(D).setOrigin(0.5, 1);
 
     this.waveAnnounce = this.add.text(W / 2, this.GAME_H / 2, '', {
@@ -995,7 +1096,7 @@ export class GameScene extends Phaser.Scene {
     const s = this.stats;
     const dmgStr  = s.damageMulti  === 1 ? '1.0x' : `${s.damageMulti.toFixed(1)}x ✓`;
     const spdStr  = s.fireRateMulti === 1 ? '1.0x' : `${s.fireRateMulti.toFixed(1)}x ✓`;
-    const jmpStr  = s.maxJumps === 2 ? '2  (double)' : '3  (triple!)';
+    const jmpStr  = s.maxJumps <= 2 ? '2  (double)' : s.maxJumps === 3 ? '3  (triple)' : `${s.maxJumps}  (quad!)`;
     const buffStr = s.buffs.length === 0 ? 'none' : s.buffs.map(b => SUPPLY_DEFS[b].label).join(' ');
     const lines = [
       `HP:    ${s.health} / ${s.maxHealth}`,
@@ -1053,6 +1154,13 @@ export class GameScene extends Phaser.Scene {
     };
     this.meleeKey6 = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SIX);
 
+    // Grapple: right-click fires grappling hook
+    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      if (pointer.rightButtonDown()) this.fireGrapple();
+    });
+    // Disable browser context menu so right-click works
+    this.input.mouse?.disableContextMenu();
+
     if (this.gameMode === 'pvp') {
       this.p2Keys = {
         up:    this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.UP),
@@ -1095,16 +1203,26 @@ export class GameScene extends Phaser.Scene {
   // ── Colliders ──────────────────────────────────────────────────────────────
 
   private setupColliders(): void {
-    this.physics.add.collider(this.player, this.groundGroup);
-    this.physics.add.collider(this.enemies, this.groundGroup);
-
+    // No ground collider — Brawlhalla style open edges.
+    // All platforms are one-way (land from above, pass through from below).
     this.physics.add.collider(this.player, this.platformGroup, undefined,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (po: any) => !this.droppingThrough && (po.body as Phaser.Physics.Arcade.Body).velocity.y >= 0, this);
+      (_player: any, plat: any) => {
+        const vy = (this.player.body as Phaser.Physics.Arcade.Body).velocity.y;
+        const isMain = plat.getData ? plat.getData('isMain') : false;
+        if (isMain) return vy >= 0; // main platform: never pass through
+        return !this.droppingThrough && vy >= 0;
+      }, this);
 
     this.physics.add.collider(this.enemies, this.platformGroup, undefined,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (eo: any) => (eo.body as Phaser.Physics.Arcade.Body).velocity.y >= 0, this);
+      (eo: any, plat: any) => {
+        const vy = (eo.body as Phaser.Physics.Arcade.Body).velocity.y;
+        const isMain = plat.getData ? plat.getData('isMain') : false;
+        const enemy = eo as unknown as Enemy;
+        if (isMain) return vy >= 0;
+        return !enemy.droppingThrough && vy >= 0;
+      }, this);
 
     this.physics.add.overlap(
       this.bullets, this.enemies,
@@ -1125,7 +1243,6 @@ export class GameScene extends Phaser.Scene {
       this.physics.add.overlap(
         this.bullets, this.player2!,
         this.onBulletHitPlayer as Phaser.Types.Physics.Arcade.ArcadePhysicsCallback, undefined, this);
-      this.physics.add.collider(this.player2!, this.groundGroup);
       this.physics.add.collider(this.player2!, this.platformGroup, undefined,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (po: any) => (po.body as Phaser.Physics.Arcade.Body).velocity.y >= 0, this);
@@ -1138,26 +1255,72 @@ export class GameScene extends Phaser.Scene {
     if (this.pvpScoreText) this.pvpScoreText.setText(`P1: ${this.p1Kills}  |  P2: ${this.p2Kills}`);
   }
 
-  // ── Camera ─────────────────────────────────────────────────────────────────
+  // ── Camera (Dynamic Brawl Camera) ──────────────────────────────────────────
 
   private setupCamera(): void {
-    this.cameras.main.setBounds(0, 0, this.GAME_W * 2, this.GAME_H);
-    // Slightly loose follow (lerp 0.08) gives camera lag — feels professional
-    this.cameras.main.startFollow(this.player, true, 0.08, 0.08);
-    this.physics.world.setBounds(0, 0, this.GAME_W * 2, this.GAME_H);
+    // Expanded bounds so the camera can follow the player past the visible stage edges
+    const PAD = 400;
+    this.cameras.main.setBounds(-PAD, -PAD, this.GAME_W * 2 + PAD * 2, this.GAME_H + PAD * 2 + VOID_KILL_Y);
+    // Physics world much larger so player can fall off-screen before the death zone kills them
+    this.physics.world.setBounds(-600, -600, this.GAME_W * 2 + 1200, this.GAME_H + 1200 + VOID_KILL_Y);
+
+    // Invisible point that the camera actually follows; we lerp it toward
+    // the midpoint between the player and the nearest enemy each frame.
+    this.cameraTarget = this.add.rectangle(this.player.x, this.player.y, 1, 1, 0, 0);
+    this.cameras.main.startFollow(this.cameraTarget, true, 0.08, 0.08);
   }
 
-  // Camera look-ahead: offset shifts in the direction the player runs so they
-  // can see more of what's ahead. Called every frame from update().
-  private updateCameraLookAhead(): void {
+  /**
+   * Brawl camera: track midpoint between player and nearest threat,
+   * zoom out when far apart, zoom in when close.
+   */
+  private updateBrawlCamera(): void {
+    // ── Find nearest threat ──
+    let nearestX    = this.player.x;
+    let nearestY    = this.player.y;
+    let nearestDist = Infinity;
+
+    if (this.gameMode === 'pvp' && this.player2) {
+      nearestX = this.player2.x;
+      nearestY = this.player2.y;
+      nearestDist = Phaser.Math.Distance.Between(this.player.x, this.player.y, nearestX, nearestY);
+    } else {
+      this.enemies.getChildren().forEach(obj => {
+        const enemy = obj as unknown as Enemy;
+        if (enemy.isDead) return;
+        const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, enemy.x, enemy.y);
+        if (dist < nearestDist) {
+          nearestDist = dist;
+          nearestX = enemy.x;
+          nearestY = enemy.y;
+        }
+      });
+    }
+
+    // ── Calculate camera target midpoint ──
+    let midX: number;
+    let midY: number;
+    if (nearestDist < 800) {
+      midX = (this.player.x + nearestX) / 2;
+      midY = (this.player.y + nearestY) / 2;
+    } else {
+      midX = this.player.x;
+      midY = this.player.y;
+    }
+
+    // Camera leash: 100px look-ahead in move direction
     const vx = this.playerBody?.velocity.x ?? 0;
-    // Target offset: up to ±95px based on horizontal speed (max ~260)
-    const targetX  = -(vx / 260) * 95;
-    const currentX = this.cameras.main.followOffset.x;
-    // Smooth interpolation — snappy when accelerating, gentle when stopping
-    const lerpSpeed = Math.abs(vx) > 20 ? 0.055 : 0.03;
-    const smoothedX = Phaser.Math.Linear(currentX, targetX, lerpSpeed);
-    this.cameras.main.setFollowOffset(smoothedX, -15); // slight upward bias
+    midX += (vx / WALK_SPEED) * 100;
+    midY -= 15; // slight upward bias
+
+    // ── Lerp the invisible target toward the midpoint ──
+    this.cameraTarget.x = Phaser.Math.Linear(this.cameraTarget.x, midX, 0.06);
+    this.cameraTarget.y = Phaser.Math.Linear(this.cameraTarget.y, midY, 0.06);
+
+    // ── Dynamic zoom based on distance to nearest threat ──
+    const zoomDist   = Phaser.Math.Clamp(nearestDist, 0, 800);
+    const targetZoom = Phaser.Math.Linear(BRAWL_CAM_ZOOM_MAX, BRAWL_CAM_ZOOM_MIN, zoomDist / 800);
+    this.cameras.main.zoom = Phaser.Math.Linear(this.cameras.main.zoom, targetZoom, 0.04);
   }
 
   // ── Update ─────────────────────────────────────────────────────────────────
@@ -1172,7 +1335,10 @@ export class GameScene extends Phaser.Scene {
       if (this.p1Kills >= this.pvpWinKills || this.p2Kills >= this.pvpWinKills) return;
     } else if (this.stats.health <= 0) return;
 
-    this.handleMovement();
+    if (!this.isGrappling && !this.isWallWalking) this.handleMovement();
+    this.updateGrapple(delta);
+    this.checkFallOffDeath();
+    this.updateGhostTrail();
     this.updatePlayerAnimation();
     this.updateGunAim();
     this.handleShooting(time);
@@ -1187,8 +1353,9 @@ export class GameScene extends Phaser.Scene {
     }
     this.updateGrenades(time);
     this.updateEnemies(delta);
+    this.updateBossShockWarning();
     this.checkSupplyPickups();
-    this.updateCameraLookAhead();
+    this.updateBrawlCamera();
     this.cleanupBullets();
 
     if (this.gameMode === 'pvp') {
@@ -1230,7 +1397,7 @@ export class GameScene extends Phaser.Scene {
     if (left)  { this.player2Body.setVelocityX(-260); this.player2FacingRight = false; }
     else if (right) { this.player2Body.setVelocityX(260); this.player2FacingRight = true; }
     else this.player2Body.setVelocityX(this.player2Body.velocity.x * 0.8);
-    if (up && this.player2Body.blocked.down) this.player2Body.setVelocityY(-420);
+    if (up && this.player2Body.blocked.down) this.player2Body.setVelocityY(-650);
   }
 
   private updateP2Animation(): void {
@@ -1278,8 +1445,10 @@ export class GameScene extends Phaser.Scene {
   // ── Movement ───────────────────────────────────────────────────────────────
 
   private handleMovement(): void {
-    const onGround = this.playerBody.blocked.down;
-    const now      = this.time.now;
+    const onGround    = this.playerBody.blocked.down;
+    const onWallLeft  = this.playerBody.blocked.left;
+    const onWallRight = this.playerBody.blocked.right;
+    const now         = this.time.now;
 
     // ── Double-tap slide (must be on ground, not already sliding) ──────────
     const justLeft  = Phaser.Input.Keyboard.JustDown(this.wasd.left)  || Phaser.Input.Keyboard.JustDown(this.cursors.left);
@@ -1301,15 +1470,12 @@ export class GameScene extends Phaser.Scene {
     // ── Slide: ease-in (first 15%) then ease-out (rest) ────────────────────
     if (this.isSliding) {
       const elapsed  = now - this.lastSlideTime;
-      const progress = elapsed / this.SLIDE_DURATION; // 0 → 1
+      const progress = elapsed / this.SLIDE_DURATION;
       if (progress >= 1) {
         this.endSlide();
       } else {
-        // Decelerate from full speed to 0 over the slide duration
         const speedMult = 1.0 - progress;
         this.playerBody.setVelocityX(this.slideDir * this.SLIDE_SPEED * Math.max(0, speedMult));
-
-        // Dead Cells-style afterimage every 55ms during slide
         if (now - this.lastAfterimageTime > 55) {
           this.lastAfterimageTime = now;
           this.spawnSlideAfterimage();
@@ -1318,19 +1484,16 @@ export class GameScene extends Phaser.Scene {
       return;
     }
 
-    // ── Normal movement ────────────────────────────────────────────────────
+    // ── Input reads ────────────────────────────────────────────────────────
     const left  = this.cursors.left.isDown  || this.wasd.left.isDown;
     const right = this.cursors.right.isDown || this.wasd.right.isDown;
     const jumpPressed = Phaser.Input.Keyboard.JustDown(this.cursors.up)    ||
                         Phaser.Input.Keyboard.JustDown(this.cursors.space) ||
                         Phaser.Input.Keyboard.JustDown(this.wasd.up);
-    const drop  = Phaser.Input.Keyboard.JustDown(this.wasd.down) ||
-                  Phaser.Input.Keyboard.JustDown(this.cursors.down);
+    const downHeld = this.wasd.down.isDown || this.cursors.down.isDown;
 
-    // ── Coyote time: keep updating grounded timestamp while truly on ground ─
+    // ── Coyote time ────────────────────────────────────────────────────────
     if (onGround && this.jumpCount === 0) this.coyoteTimer = now;
-
-    // ── Jump buffer: record when jump was pressed ─────────────────────────
     if (jumpPressed) this.jumpBufferTimer = now;
 
     // ── Landing detection ──────────────────────────────────────────────────
@@ -1339,11 +1502,99 @@ export class GameScene extends Phaser.Scene {
     if (!onGround)  this.lastLandVy = this.playerBody.velocity.y;
     this.wasOnGround = onGround;
 
-    if (onGround) this.jumpCount = 0;
+    // ── Ground reset ───────────────────────────────────────────────────────
+    if (onGround) {
+      this.jumpCount = 0;
+      if (this.isFastFalling) {
+        this.isFastFalling = false;
+        this.playerBody.setGravityY(BASE_GRAVITY_Y);
+        this.playerBody.setMaxVelocityY(900);
+      }
+      this.isWallSliding = false;
+    }
 
-    if (left)       this.playerBody.setVelocityX(-260);
-    else if (right) this.playerBody.setVelocityX(260);
-    else            this.playerBody.setVelocityX(this.playerBody.velocity.x * 0.8);
+    // ── Wall-slide detection (only while falling, not fast-falling) ────────
+    const touchingWall = !onGround && (onWallLeft || onWallRight);
+    const falling      = this.playerBody.velocity.y > 0;
+    if (touchingWall && falling && !this.isFastFalling && !this.isWallWalking) {
+      if (!this.isWallSliding) {
+        this.isWallSliding = true;
+        this.wallSlideDir  = onWallRight ? 1 : -1;
+        this.jumpCount     = Math.min(this.jumpCount, 1);
+      }
+      this.playerBody.velocity.y = Math.min(this.playerBody.velocity.y, WALL_SLIDE_SPEED);
+      if (now - this.lastDustTime > 120) {
+        this.lastDustTime = now;
+        const wx = this.player.x + this.wallSlideDir * PLAYER_RADIUS;
+        this.spawnWallSlideDust(wx, this.player.y);
+      }
+    } else if (!touchingWall) {
+      this.isWallSliding = false;
+    }
+
+    // ── Wall-Walking (Sticky Terrain) ────────────────────────────────────
+    // Activate: touching wall + moving toward it + moving upward (W/Up held)
+    const holdingUp     = this.cursors.up.isDown || this.wasd.up.isDown;
+    const movingIntoWall = (onWallLeft && left) || (onWallRight && right);
+    if (touchingWall && holdingUp && movingIntoWall && !this.isWallWalking && !onGround) {
+      this.isWallWalking  = true;
+      this.wallWalkDir    = onWallRight ? 1 : -1;
+      this.wallWalkTimer  = 0;
+      this.isWallSliding  = false;
+      this.playerBody.setAllowGravity(false);
+      this.playerBody.setVelocity(0, -this.WALL_WALK_SPEED);
+      // Rotate sprite to face the wall
+      this.tweens.killTweensOf(this.playerSprite);
+      this.playerSprite.setRotation(this.wallWalkDir * Math.PI * 0.5);
+    }
+    if (this.isWallWalking) {
+      this.wallWalkTimer += this.game.loop.delta;
+      const stillOnWall = (this.wallWalkDir > 0 ? onWallRight : onWallLeft);
+      if (!stillOnWall || !holdingUp || this.wallWalkTimer > this.WALL_WALK_DURATION) {
+        this.exitWallWalk(jumpPressed);
+      } else {
+        this.playerBody.setVelocityY(-this.WALL_WALK_SPEED);
+        this.playerBody.setVelocityX(this.wallWalkDir * 20);
+        if (now - this.lastDustTime > 80) {
+          this.lastDustTime = now;
+          this.spawnWallSlideDust(this.player.x + this.wallWalkDir * PLAYER_RADIUS, this.player.y);
+        }
+        // Jump off wall during wall-walk for diagonal speed boost
+        if (jumpPressed) {
+          this.exitWallWalk(true);
+          return;
+        }
+        return; // skip normal movement while wall-walking
+      }
+    }
+
+    // ── Wall-jump ──────────────────────────────────────────────────────────
+    if (this.isWallSliding && jumpPressed) {
+      this.playerBody.setVelocity(-this.wallSlideDir * WALL_JUMP_VX, WALL_JUMP_VY);
+      this.isWallSliding = false;
+      this.jumpCount     = 1;
+      this.jumpBufferTimer = -9999;
+      this.tweens.killTweensOf(this.playerSprite);
+      this.tweens.add({
+        targets: this.playerSprite,
+        scaleX: CHAR_SCALE * 0.72, scaleY: CHAR_SCALE * 1.38,
+        duration: 75, yoyo: true, ease: 'Power2',
+        onComplete: () => this.playerSprite.setScale(CHAR_SCALE),
+      });
+      this.spawnDoubleJumpEffect();
+      return;
+    }
+
+    // ── Horizontal movement (weapon weight affects speed) ───────────────
+    const weightKey = this.isMeleeMode ? this.currentMelee : this.currentWeapon;
+    const speedMod  = WEAPON_SPEED_MULT[weightKey] ?? 1.0;
+    const moveSpeed = WALK_SPEED * speedMod;
+    if (!this.isWallSliding) {
+      if (left)       this.playerBody.setVelocityX(-moveSpeed);
+      else if (right) this.playerBody.setVelocityX(moveSpeed);
+      else if (onGround) this.playerBody.setVelocityX(this.playerBody.velocity.x * 0.8);
+      else this.playerBody.setVelocityX(this.playerBody.velocity.x * AIR_FRICTION);
+    }
 
     // ── Running dust ──────────────────────────────────────────────────────
     if (onGround && Math.abs(this.playerBody.velocity.x) > 90 && !this.isSliding) {
@@ -1353,10 +1604,23 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
+    // ── Fast fall (hold down while airborne) ──────────────────────────────
+    if (!onGround && downHeld && !this.isWallSliding) {
+      if (!this.isFastFalling) {
+        this.isFastFalling = true;
+        this.playerBody.setGravityY(BASE_GRAVITY_Y * FAST_FALL_GRAVITY_MULT);
+        this.playerBody.setMaxVelocityY(FAST_FALL_MAX_VY);
+        this.playerBody.setVelocityY(Math.max(this.playerBody.velocity.y, 800));
+      }
+    }
+    if (this.isFastFalling && (onGround || (!downHeld && !this.isWallSliding))) {
+      this.isFastFalling = false;
+      this.playerBody.setGravityY(BASE_GRAVITY_Y);
+      this.playerBody.setMaxVelocityY(900);
+    }
+
     // ── Jump with coyote time + jump buffer ───────────────────────────────
-    // coyoteAvail: walked off a ledge but within grace window (first jump only)
     const coyoteAvail  = !onGround && this.jumpCount === 0 && (now - this.coyoteTimer < this.COYOTE_DURATION);
-    // bufferedJump: player pressed jump slightly early, now they've landed
     const bufferedJump = now - this.jumpBufferTimer < this.JUMP_BUFFER_DURATION;
 
     const doFirstJump = bufferedJump && (onGround || coyoteAvail) && this.jumpCount === 0;
@@ -1364,10 +1628,14 @@ export class GameScene extends Phaser.Scene {
 
     if (doFirstJump || doExtraJump) {
       const isFirst = this.jumpCount === 0;
-      this.playerBody.setVelocityY(isFirst ? -580 : -520);
+      this.playerBody.setVelocityY(isFirst ? -650 : -550);
       this.jumpCount = isFirst ? 1 : this.jumpCount + 1;
-      this.jumpBufferTimer = -9999; // consume the buffer
-      // Jump squash-stretch: tall & narrow at takeoff
+      this.jumpBufferTimer = -9999;
+      if (this.isFastFalling) {
+        this.isFastFalling = false;
+        this.playerBody.setGravityY(BASE_GRAVITY_Y);
+        this.playerBody.setMaxVelocityY(900);
+      }
       this.tweens.killTweensOf(this.playerSprite);
       this.tweens.add({
         targets: this.playerSprite,
@@ -1378,14 +1646,58 @@ export class GameScene extends Phaser.Scene {
       isFirst ? this.spawnJumpEffect() : this.spawnDoubleJumpEffect();
     }
 
-    if (drop) {
-      if (onGround && !this.droppingThrough) {
-        this.droppingThrough = true;
-        this.playerBody.setVelocityY(120);
-        this.time.delayedCall(300, () => { this.droppingThrough = false; });
-      } else if (!onGround) {
-        this.playerBody.setVelocityY(Math.max(this.playerBody.velocity.y, 600));
-      }
+    // ── Soft platform drop-through (hold Down while on a platform) ────────
+    // Block drop on main platform to prevent suicide
+    if (downHeld && onGround && !this.droppingThrough && !this.isOnMainPlatform()) {
+      this.droppingThrough = true;
+      this.playerBody.setVelocityY(200);
+      this.time.delayedCall(200, () => { this.droppingThrough = false; });
+    }
+  }
+
+  private exitWallWalk(withJump: boolean): void {
+    this.isWallWalking = false;
+    this.playerBody.setAllowGravity(true);
+    // Smoothly un-rotate the sprite
+    this.tweens.killTweensOf(this.playerSprite);
+    this.tweens.add({
+      targets: this.playerSprite, rotation: 0,
+      duration: 120, ease: 'Power2',
+    });
+    if (withJump) {
+      // Diagonal speed boost off the wall
+      const boostVX = -this.wallWalkDir * (WALL_JUMP_VX * 1.3);
+      const boostVY = WALL_JUMP_VY * 0.9;
+      this.playerBody.setVelocity(boostVX, boostVY);
+      this.jumpCount = 1;
+      this.spawnDoubleJumpEffect();
+    }
+  }
+
+  private isOnMainPlatform(): boolean {
+    if (!this.playerBody.blocked.down) return false;
+    const x = this.player.x;
+    const y = this.player.y;
+    // Main platform: center 600, width 2000 → x in [-400, 1600], top ~510
+    return x >= -400 && x <= 1600 && y >= 400 && y <= 560;
+  }
+
+  private spawnWallSlideDust(x: number, y: number): void {
+    if (!this.vfxAllowed(2)) return;
+    for (let i = 0; i < 2; i++) {
+      const spark = this.vfxCircle(
+        x + Phaser.Math.Between(-3, 3),
+        y + Phaser.Math.Between(-8, 8),
+        Phaser.Math.Between(2, 4), 0xccccdd, 0.7, 10,
+      );
+      this.tweens.add({
+        targets: spark,
+        x: spark.x - this.wallSlideDir * Phaser.Math.Between(8, 18),
+        y: spark.y + Phaser.Math.Between(4, 12),
+        alpha: 0, scale: 0,
+        duration: Phaser.Math.Between(150, 280),
+        onComplete: () => { spark.destroy(); this.vfxDone(); },
+      });
     }
   }
 
@@ -1394,11 +1706,10 @@ export class GameScene extends Phaser.Scene {
     this.slideDir      = dir;
     this.lastSlideTime = this.time.now;
     this.facingRight   = dir > 0;
-    // Lift the velocity cap so the dash isn't clamped to the normal walk cap
     this.playerBody.setMaxVelocityX(this.SLIDE_SPEED + 80);
-    // Immediate full-speed kick — no ramp needed, player shoots forward
     this.playerBody.setVelocityX(dir * this.SLIDE_SPEED);
-    // Camera blink + directional dust burst to confirm trigger visually
+    // I-frames: 100ms invulnerability at slide start
+    this.stats.invincibleUntil = Math.max(this.stats.invincibleUntil, this.time.now + 100);
     this.cameras.main.flash(70, 200, 210, 255, false);
     const feetY = this.player.y + PLAYER_RADIUS + 2;
     for (let i = 0; i < 6; i++) {
@@ -1410,8 +1721,274 @@ export class GameScene extends Phaser.Scene {
 
   private endSlide(): void {
     this.isSliding = false;
-    // Restore normal velocity cap
-    this.playerBody.setMaxVelocityX(280);
+    this.playerBody.setMaxVelocityX(WALK_SPEED + 20);
+  }
+
+  // ── Grappling hook ───────────────────────────────────────────────────────
+
+  /** Hook line / ray origin (from player “hand” toward crosshair) */
+  private getGrappleMuzzleWorld(): { x: number; y: number } {
+    const pointer = this.input.activePointer;
+    const pivotY = this.player.y + GUN_Y_OFFSET;
+    const ang = Math.atan2(pointer.worldY - pivotY, pointer.worldX - this.player.x);
+    const d = 34;
+    return { x: this.player.x + Math.cos(ang) * d, y: pivotY + Math.sin(ang) * d };
+  }
+
+  private fireGrapple(): void {
+    const now = this.time.now;
+    if (this.isGrappling || now - this.lastGrappleTime < this.GRAPPLE_COOLDOWN) return;
+    if (this.stats.health <= 0) return;
+
+    const pointer = this.input.activePointer;
+    const tx = pointer.worldX;
+    const ty = pointer.worldY;
+    const muzzle = this.getGrappleMuzzleWorld();
+    const dist = Phaser.Math.Distance.Between(muzzle.x, muzzle.y, tx, ty);
+    if (dist > this.GRAPPLE_MAX_DIST || dist < 30) return;
+
+    const px = muzzle.x;
+    const py = muzzle.y;
+    const dx = tx - px;
+    const dy = ty - py;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+
+    // ── Enemy check: if hook hits an Enemy-tagged target along the ray ───────
+    let hitEnemy: Enemy | null = null;
+    let hitDist = 9999;
+    for (const obj of this.enemies.getChildren()) {
+      const enemy = obj as unknown as Enemy;
+      if (enemy.isDead || !enemy.getData?.('Enemy')) continue;
+      const ex = enemy.x;
+      const ey = enemy.y;
+      const toEnemy = Phaser.Math.Distance.Between(px, py, ex, ey);
+      if (toEnemy > this.GRAPPLE_MAX_DIST || toEnemy < 10) continue;
+      const proj = (ex - px) * ux + (ey - py) * uy;
+      if (proj < 0) continue;
+      const perp = Math.abs((ex - px) * uy - (ey - py) * ux);
+      if (perp < ENEMY_RADIUS + 12 && proj < hitDist) {
+        hitDist = proj;
+        hitEnemy = enemy;
+      }
+    }
+
+    if (hitEnemy) {
+      const e = hitEnemy;
+      this.grappleTarget.x = e.x;
+      this.grappleTarget.y = e.y;
+      this.grappleTargetEnemy = e;
+      e.stunUntil = now + this.GRAPPLE_STUN_MS;
+      const eb = e.body as Phaser.Physics.Arcade.Body;
+      const pullX = (px - e.x) / Math.max(1, Math.hypot(px - e.x, py - e.y)) * this.GRAPPLE_ENEMY_PULL;
+      const pullY = (py - e.y) / Math.max(1, Math.hypot(px - e.x, py - e.y)) * this.GRAPPLE_ENEMY_PULL;
+      eb.setVelocity(pullX, pullY);
+      if (e.sprite) {
+        e.sprite.setTint(0xffffaa);
+        this.time.delayedCall(this.GRAPPLE_STUN_MS, () => {
+          if (e.active && !e.isDead) e.sprite?.setTint(e.baseTint);
+        });
+      }
+    } else {
+      this.grappleTargetEnemy = null;
+      let bestPlatX = tx;
+      let bestPlatY = ty;
+      let bestDist  = 80;
+      let foundPlatform = false;
+      this.platformGroup.getChildren().forEach(obj => {
+        const p = obj as Phaser.GameObjects.Rectangle;
+        const body = p.body as Phaser.Physics.Arcade.StaticBody;
+        const bpX = body.center.x;
+        const bpY = body.center.y;
+        const d = Phaser.Math.Distance.Between(tx, ty, bpX, bpY);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPlatX = bpX;
+          bestPlatY = bpY - 20;
+          foundPlatform = true;
+        }
+      });
+      this.grappleTarget.x = foundPlatform ? bestPlatX : tx;
+      this.grappleTarget.y = foundPlatform ? bestPlatY : ty;
+      this.grappleTarzan   = foundPlatform;
+    }
+
+    if (hitEnemy) this.grappleTarzan = false;
+    this.grappleRopeLength = Phaser.Math.Distance.Between(px, py, this.grappleTarget.x, this.grappleTarget.y);
+    this.grappleVelX = 0;
+    this.grappleVelY = 0;
+    this.isGrappling     = true;
+    this.grappleProgress = 0;
+    this.lastGrappleTime = now;
+
+    if (this.isFastFalling) {
+      this.isFastFalling = false;
+      this.playerBody.setGravityY(BASE_GRAVITY_Y);
+      this.playerBody.setMaxVelocityY(900);
+    }
+    this.isWallSliding = false;
+    this.playerBody.setAllowGravity(false);
+
+    if (!this.grappleLine) this.grappleLine = this.add.graphics().setDepth(55);
+    this.playSound('sfx-ui-click', { volume: 0.3 });
+  }
+
+  private updateGrapple(delta: number): void {
+    if (!this.isGrappling) return;
+
+    if (this.grappleTargetEnemy && !this.grappleTargetEnemy.isDead && this.grappleTargetEnemy.active) {
+      this.grappleTarget.x = this.grappleTargetEnemy.x;
+      this.grappleTarget.y = this.grappleTargetEnemy.y;
+      const eb = this.grappleTargetEnemy.body as Phaser.Physics.Arcade.Body;
+      const pdx = this.player.x - this.grappleTargetEnemy.x;
+      const pdy = this.player.y - this.grappleTargetEnemy.y;
+      const plen = Math.hypot(pdx, pdy) || 1;
+      eb.setVelocity(
+        (pdx / plen) * this.GRAPPLE_ENEMY_PULL * 0.15,
+        (pdy / plen) * this.GRAPPLE_ENEMY_PULL * 0.15,
+      );
+    } else if (this.grappleTargetEnemy) {
+      this.endGrapple();
+      return;
+    }
+
+    const ax = this.grappleTarget.x;
+    const ay = this.grappleTarget.y;
+    const dx = ax - this.player.x;
+    const dy = ay - this.player.y;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist < 20) { this.endGrapple(); return; }
+
+    const dt = delta / 1000;
+    const nx = dx / dist;
+    const ny = dy / dist;
+    const left  = this.cursors.left.isDown  || this.wasd.left.isDown;
+    const right = this.cursors.right.isDown || this.wasd.right.isDown;
+    const tangentX = -ny;
+    const tangentY = nx;
+    const tarzanMult = this.grappleTarzan ? 1.22 : 1;
+
+    if (dist >= this.grappleRopeLength * 0.98) {
+      const over = dist - this.grappleRopeLength;
+      const springForce = this.GRAPPLE_SPRING_K * over;
+      const vToward = this.playerBody.velocity.x * nx + this.playerBody.velocity.y * ny;
+      this.grappleVelX = (this.grappleVelX + nx * springForce * dt) * this.GRAPPLE_DAMPING;
+      this.grappleVelY = (this.grappleVelY + ny * springForce * dt) * this.GRAPPLE_DAMPING;
+      let vx = this.playerBody.velocity.x - nx * vToward * 0.3 + this.grappleVelX;
+      let vy = this.playerBody.velocity.y - ny * vToward * 0.3 + this.grappleVelY;
+      if (left)  { vx += tangentX * this.GRAPPLE_SWING_FORCE * tarzanMult; vy += tangentY * this.GRAPPLE_SWING_FORCE * tarzanMult; }
+      if (right) { vx -= tangentX * this.GRAPPLE_SWING_FORCE * tarzanMult; vy -= tangentY * this.GRAPPLE_SWING_FORCE * tarzanMult; }
+      if (this.grappleTarzan && this.player.y > ay - 8) vy -= 200 * dt;
+      this.playerBody.setVelocity(vx, vy);
+    } else {
+      let vx = nx * this.GRAPPLE_SPEED;
+      let vy = ny * this.GRAPPLE_SPEED;
+      if (left)  { vx += tangentX * this.GRAPPLE_SWING_FORCE * tarzanMult; vy += tangentY * this.GRAPPLE_SWING_FORCE * tarzanMult; }
+      if (right) { vx -= tangentX * this.GRAPPLE_SWING_FORCE * tarzanMult; vy -= tangentY * this.GRAPPLE_SWING_FORCE * tarzanMult; }
+      if (this.grappleTarzan && this.player.y > ay) vy -= 120 * dt;
+      this.playerBody.setVelocity(vx, vy);
+    }
+
+    const mus = this.getGrappleMuzzleWorld();
+    if (this.grappleLine) {
+      this.grappleLine.clear();
+      this.grappleLine.lineStyle(2, this.grappleTargetEnemy ? 0xff8844 : 0xffdd44, 0.9);
+      this.grappleLine.beginPath();
+      this.grappleLine.moveTo(mus.x, mus.y);
+      this.grappleLine.lineTo(ax, ay);
+      this.grappleLine.strokePath();
+      this.grappleLine.fillStyle(this.grappleTargetEnemy ? 0xff8844 : 0xffdd44, 1);
+      this.grappleLine.fillCircle(ax, ay, 4);
+    }
+
+    this.grappleProgress += delta;
+    if (this.grappleProgress > 800) this.endGrapple();
+  }
+
+  private endGrapple(): void {
+    this.isGrappling = false;
+    this.grappleTargetEnemy = null;
+    this.grappleTarzan     = false;
+    this.playerBody.setAllowGravity(true);
+    if (this.grappleLine) this.grappleLine.clear();
+  }
+
+  // ── Ghosting after-image ────────────────────────────────────────────────
+
+  private updateGhostTrail(): void {
+    const speed = Math.hypot(this.playerBody.velocity.x, this.playerBody.velocity.y);
+    const threshold = this.isGrappling || this.isWallWalking ? 200 : 500;
+    if (speed < threshold) return;
+    const now = this.time.now;
+    if (now - this.lastGhostTime < this.GHOST_INTERVAL) return;
+    this.lastGhostTime = now;
+
+    // Spawn a faint copy of the player sprite
+    const ghost = this.add.sprite(this.player.x, this.player.y, this.playerSprite.texture.key)
+      .setOrigin(this.playerSprite.originX, this.playerSprite.originY)
+      .setScale(this.playerSprite.scaleX, this.playerSprite.scaleY)
+      .setRotation(this.playerSprite.rotation)
+      .setFlipX(this.playerSprite.flipX)
+      .setAlpha(0.4)
+      .setTint(this.isGrappling ? 0xffdd44 : this.isWallWalking ? 0x88ccff : 0xffffff)
+      .setDepth(this.player.depth - 1);
+    this.tweens.add({
+      targets: ghost, alpha: 0, scale: ghost.scaleX * 0.7,
+      duration: 250, ease: 'Power2',
+      onComplete: () => ghost.destroy(),
+    });
+  }
+
+  // ── Fall-off death zone ──────────────────────────────────────────────────
+
+  private checkFallOffDeath(): void {
+    const killY = this.GAME_H + VOID_KILL_Y;
+    const killXMin = -300;
+    const killXMax = this.GAME_W * 2 + 300;
+
+    if (this.player.y > killY || this.player.x < killXMin || this.player.x > killXMax) {
+      if (this.gameMode === 'pvp') {
+        this.onPvPDeath(1);
+        this.player.x = 300;
+        this.player.y = 200;
+        this.playerBody.setVelocity(0, 0);
+      } else {
+        // Hardcore: take heavy fall damage, respawn on stage
+        const fallDmg = 35;
+        this.stats.health = Math.max(0, this.stats.health - fallDmg);
+        this.showDamageNumber(this.player.x, this.player.y - 40, fallDmg);
+        this.cameras.main.shake(200, 0.008);
+        this.cameras.main.flash(150, 180, 0, 0, false);
+        this.updateHealthBar();
+        if (this.stats.health <= 0) {
+          this.gameOver();
+          return;
+        }
+        // Respawn on the main stage platform
+        this.player.x = 600;
+        this.player.y = 200;
+        this.playerBody.setVelocity(0, 0);
+        this.stats.invincibleUntil = this.time.now + 1000;
+        // Flash the player to indicate invincibility
+        this.tweens.add({
+          targets: this.player, alpha: { from: 0.3, to: 1 },
+          duration: 100, repeat: 4, yoyo: true,
+        });
+      }
+      if (this.isGrappling) this.endGrapple();
+    }
+
+    // P2 fall-off
+    if (this.gameMode === 'pvp' && this.player2) {
+      if (this.player2.y > killY || this.player2.x < killXMin || this.player2.x > killXMax) {
+        this.onPvPDeath(2);
+        this.player2.x = this.GAME_W * 2 - 300;
+        this.player2.y = 200;
+        this.player2Body?.setVelocity(0, 0);
+      }
+    }
   }
 
   // ── Gun aim ────────────────────────────────────────────────────────────────
@@ -1457,7 +2034,7 @@ export class GameScene extends Phaser.Scene {
 
   private handleMeleeAttack(time: number): void {
     if (!this.isMeleeMode) return;
-    if (!this.input.activePointer.isDown) return;
+    if (!this.input.activePointer.isDown || !this.input.activePointer.leftButtonDown()) return;
     if (this.isMeleeSwinging) return;
     const m = MELEE_WEAPONS[this.currentMelee];
     if (time < this.lastMeleeTime + m.cooldown) return;
@@ -1478,7 +2055,6 @@ export class GameScene extends Phaser.Scene {
     const endAng   = aimAngle + arcRad * 0.5 + m.rotationOffset;
     const swingDur = m.cooldown * 0.5;
 
-    // Start at sweep-start angle, then tween forward
     this.playerGun.setRotation(startAng);
     this.tweens.add({
       targets:  this.playerGun,
@@ -1488,41 +2064,70 @@ export class GameScene extends Phaser.Scene {
       onComplete: () => { this.isMeleeSwinging = false; },
     });
 
-    // Small camera bump
     this.cameras.main.shake(40, 0.003);
 
-    // Hit detection fires at swing midpoint
-    this.time.delayedCall(swingDur * 0.40, () => {
-      this.checkMeleeHit(aimAngle, m.range, m.arcDeg, m.damage, m.color);
-    });
+    // ── Hitbox Lifecycle: 150ms active hitbox with continuous detection ────
+    const alreadyHit = new Set<Phaser.GameObjects.GameObject>();
+    const hitboxStart = swingDur * 0.30;
+    const hitboxDuration = 150;
+    const checkInterval = 25;
+    const checks = Math.ceil(hitboxDuration / checkInterval);
+    for (let i = 0; i < checks; i++) {
+      this.time.delayedCall(hitboxStart + i * checkInterval, () => {
+        this.checkMeleeHit(aimAngle, m.range, m.arcDeg, m.damage, m.color, alreadyHit);
+      });
+    }
 
-    // Slash VFX spawns immediately
     this.spawnMeleeSlashVFX(this.player.x, this.player.y + GUN_Y_OFFSET, aimAngle, m.range, m.arcDeg, m.color);
   }
 
-  private checkMeleeHit(aimAngle: number, range: number, arcDeg: number, damage: number, color: number): void {
+  private checkMeleeHit(aimAngle: number, range: number, arcDeg: number, damage: number, color: number, alreadyHit?: Set<Phaser.GameObjects.GameObject>): void {
     const arcRad = (arcDeg * Math.PI) / 180;
     let hitPlayed = false;
     (this.enemies.getChildren() as unknown as Enemy[]).forEach(enemy => {
       if (enemy.isDead || !enemy.active) return;
+      if (alreadyHit?.has(enemy)) return;
       const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, enemy.x, enemy.y);
       if (dist > range) return;
 
-      // Check that the enemy falls within the swing arc
       let angleToEnemy = Math.atan2(enemy.y - this.player.y, enemy.x - this.player.x);
       let diff = Math.abs(angleToEnemy - aimAngle);
       if (diff > Math.PI) diff = Math.PI * 2 - diff;
       if (diff > arcRad * 0.5) return;
 
+      alreadyHit?.add(enemy);
       if (!hitPlayed) { this.playSound('sfx-melee-hit', { volume: 0.6 }); hitPlayed = true; }
-      const finalDmg = Math.round(damage * this.stats.damageMulti * (this.isOverdrive ? 2 : 1));
+
+      // ── Momentum Damage: bonus scales with player speed ──
+      const playerSpeed = Math.hypot(this.playerBody.velocity.x, this.playerBody.velocity.y);
+      const speedBonus  = playerSpeed * 0.05;
+      const isFinisher  = enemy.hp > 0 && enemy.hp <= enemy.maxHp * 0.10;
+      const baseDmg     = damage * this.stats.damageMulti * (this.isOverdrive ? 2 : 1);
+      const finalDmg    = Math.round(baseDmg + speedBonus);
       enemy.hp -= finalDmg;
       this.showDamageNumber(enemy.x, enemy.y - 28, finalDmg);
       this.spawnHitEffect(enemy.x, enemy.y);
       this.spawnImpactSparks(enemy.x, enemy.y, color);
       this.addPowerCharge(10);
 
-      // Hit flash + animation (same as bullet hit)
+      // ── Velocity-scaled knockback ──
+      const kbDir = Math.atan2(enemy.y - this.player.y, enemy.x - this.player.x);
+      const kbMag = 250 + playerSpeed * 0.3;
+      const eb = enemy.body as Phaser.Physics.Arcade.Body;
+      eb.setVelocity(Math.cos(kbDir) * kbMag, Math.sin(kbDir) * kbMag - 150);
+
+      // ── 35ms Hit-Stop for weight/impact feel ──
+      if (!this.isHitPausing) {
+        this.isHitPausing = true;
+        this.physics.world.timeScale = 10; // effectively ~10x slowdown
+        this.time.timeScale = 0.1;
+        this.time.delayedCall(35, () => {
+          this.physics.world.timeScale = 1;
+          this.time.timeScale = 1;
+          this.isHitPausing = false;
+        });
+      }
+
       if (enemy.sprite && !enemy.isDead) {
         const px = this.enemyAnimPrefix(enemy);
         enemy.sprite.setTint(0xffffff);
@@ -1539,6 +2144,16 @@ export class GameScene extends Phaser.Scene {
         });
       }
 
+      // Screen shake scales with momentum
+      const shakeIntensity = Math.min(0.015, 0.004 + playerSpeed * 0.00002);
+      this.cameras.main.shake(100, shakeIntensity);
+
+      if (isFinisher && enemy.hp <= 0) {
+        this.addPowerCharge(20);
+        this.cameras.main.shake(120, 0.008);
+        this.cameras.main.flash(100, 255, 200, 50, false);
+        this.showAnnounce('FINISHER!', '#ffcc00', 36);
+      }
       if (enemy.hp <= 0) {
         this.runMeleeKills++;
         this.killEnemy(enemy);
@@ -1594,8 +2209,9 @@ export class GameScene extends Phaser.Scene {
     if (this.isReloading && !this.isOverdrive) return;
     const w = BASE_WEAPONS[this.currentWeapon];
     // Overdrive triples fire rate on top of existing multiplier
-    const cooldown = w.fireRate / this.stats.fireRateMulti / (this.isOverdrive ? 3 : 1);
-    if (this.input.activePointer.isDown && time > this.lastFired + cooldown) {
+    const rawCd = w.fireRate / this.stats.fireRateMulti / (this.isOverdrive ? 3 : 1);
+    const cooldown = Math.max(18, rawCd);
+    if (this.input.activePointer.isDown && this.input.activePointer.leftButtonDown() && time > this.lastFired + cooldown) {
       if (this.magAmmo[this.currentWeapon] <= 0 && !this.isOverdrive) {
         // Try to reload if reserve available, otherwise block
         if (this.reserveAmmo[this.currentWeapon] > 0) this.startReload();
@@ -2267,10 +2883,10 @@ export class GameScene extends Phaser.Scene {
     this.updatePowerBarUI();
   }
 
-  private showAnnounce(text: string, color: string, size = 42): void {
+  private showAnnounce(text: string, color: string, size = 42, fadeMs = 900): void {
     this.tweens.killTweensOf(this.waveAnnounce);
     this.waveAnnounce.setText(text).setColor(color).setFontSize(size).setAlpha(1);
-    this.tweens.add({ targets: this.waveAnnounce, alpha: 0, duration: 900, ease: 'Power2' });
+    this.tweens.add({ targets: this.waveAnnounce, alpha: 0, duration: fadeMs, ease: 'Power2' });
   }
 
   private showKillStreak(label: string, color: string): void {
@@ -2312,7 +2928,10 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  private showBuffPopup(wx: number, wy: number, type: SupplyType): void {
+  private showBuffPopup(
+    wx: number, wy: number, type: SupplyType,
+    custom?: { headline: string; sub: string },
+  ): void {
     const def = SUPPLY_DEFS[type];
     const col = def.color;
     const hex = '#' + col.toString(16).padStart(6, '0');
@@ -2325,7 +2944,7 @@ export class GameScene extends Phaser.Scene {
       triplejump: { headline: `${def.symbol}  TRIPLE JUMP`,      sub: 'EXTRA JUMP UNLOCKED' },
       ammo:       { headline: `${def.symbol}  AMMO REFILL`,      sub: 'ALL WEAPONS LOADED' },
     };
-    const d = DISPLAY[type];
+    const d = custom ?? DISPLAY[type];
 
     // Subtle camera flash tinted to buff colour
     const r = (col >> 16) & 0xff;
@@ -2423,9 +3042,16 @@ export class GameScene extends Phaser.Scene {
   // ── Enemy spawning ─────────────────────────────────────────────────────────
 
   private spawnEnemy(type: EnemyType = 'normal'): void {
-    const left   = Math.random() > 0.5;
-    const spawnX = left ? 50 : this.GAME_W * 2 - 50;
-    const spawnY = this.GAME_H - 100;
+    let spawnX: number;
+    let spawnY: number;
+    if (type === 'boss') {
+      spawnX = 600;
+      spawnY = 410;
+    } else {
+      const pt = this.platformPoints[Phaser.Math.Between(0, this.platformPoints.length - 1)];
+      spawnX = Phaser.Math.Clamp(pt.x + Phaser.Math.Between(-110, 110), 100, this.GAME_W * 2 - 100);
+      spawnY = pt.y - 92;
+    }
 
     // ── Per-type config ──────────────────────────────────────────────────────
     type EnemyCfg = { tint: number; hpMult: number; spriteScale: number; hpBarY: number; warpColor: number; hpBarW: number };
@@ -2433,7 +3059,7 @@ export class GameScene extends Phaser.Scene {
       normal:    { tint: 0xff6677, hpMult: 1.0, spriteScale: CHAR_SCALE,       hpBarY: -138, warpColor: 0xff4466, hpBarW: 40 },
       ogre:      { tint: 0xffdd22, hpMult: 3.5, spriteScale: CHAR_SCALE * 1.5, hpBarY: -195, warpColor: 0xffcc00, hpBarW: 60 },
       berserker: { tint: 0xff2211, hpMult: 0.8, spriteScale: CHAR_SCALE * 0.9, hpBarY: -128, warpColor: 0xff1100, hpBarW: 36 },
-      boss:      { tint: 0x9933ff, hpMult: 10.0, spriteScale: CHAR_SCALE * 1.8, hpBarY: -220, warpColor: 0xaa55ff, hpBarW: 90 },
+      boss:      { tint: 0x9933ff, hpMult: 16.0, spriteScale: CHAR_SCALE * 1.8, hpBarY: -220, warpColor: 0xaa55ff, hpBarW: 90 },
     };
     const cfg = CFG[type];
     const animPrefix = type === 'ogre' || type === 'boss' ? 'enemy2' : type === 'berserker' ? 'enemy4' : 'enemy';
@@ -2471,7 +3097,10 @@ export class GameScene extends Phaser.Scene {
     container.isCharging     = false;
     container.chargeTimer    = 0;
     container.chargeCooldown = 0;
+    container.stunUntil      = 0;
+    container.bossShockCd    = type === 'boss' ? 2000 : 0;
 
+    container.setData('Enemy', true);
     this.physics.add.existing(container);
     const b = container.body as Phaser.Physics.Arcade.Body;
     if (type === 'boss') {
@@ -2482,7 +3111,7 @@ export class GameScene extends Phaser.Scene {
       b.setSize(32, 156); b.setOffset(-16, -115);
     }
     b.setGravityY(300);
-    b.setCollideWorldBounds(true);
+    b.setCollideWorldBounds(false);
     this.enemies.add(container);
 
     const ec1 = this.physics.add.collider(container, this.groundGroup);
@@ -2512,11 +3141,21 @@ export class GameScene extends Phaser.Scene {
       if (enemy.isDead) return;
       const body = enemy.body as Phaser.Physics.Arcade.Body;
 
-      switch (enemy.enemyType) {
-        case 'ogre':      this.updateOgreAI(enemy, body, delta); break;
-        case 'berserker': this.updateBerserkerAI(enemy, body, delta); break;
-        case 'boss':     this.updateBossAI(enemy, body, delta); break;
-        default:          this.updateNormalAI(enemy, body, delta); break;
+      // Kill enemies that fall off the map
+      if (enemy.y > this.GAME_H + VOID_KILL_Y) {
+        this.killEnemy(enemy);
+        return;
+      }
+
+      if (this.time.now < enemy.stunUntil) {
+        body.setVelocity(0, 0);
+      } else {
+        switch (enemy.enemyType) {
+          case 'ogre':      this.updateOgreAI(enemy, body, delta); break;
+          case 'berserker': this.updateBerserkerAI(enemy, body, delta); break;
+          case 'boss':     this.updateBossAI(enemy, body, delta); break;
+          default:          this.updateNormalAI(enemy, body, delta); break;
+        }
       }
 
       const hpBarW = enemy.enemyType === 'boss' ? 90 : enemy.enemyType === 'ogre' ? 60 : enemy.enemyType === 'berserker' ? 36 : 40;
@@ -2524,6 +3163,12 @@ export class GameScene extends Phaser.Scene {
       enemy.hpBar.setScale(ratio, 1);
       enemy.hpBar.setX(-(hpBarW / 2) * (1 - ratio));
       enemy.hpBar.setFillStyle(ratio > 0.5 ? 0x00ff88 : ratio > 0.25 ? 0xffaa00 : 0xff2222);
+
+      // ── Danger Zone: flash white when below 10% HP ──
+      if (ratio > 0 && ratio <= 0.10 && enemy.sprite) {
+        const flash = Math.sin(this.time.now * 0.012) > 0;
+        enemy.sprite.setTint(flash ? 0xffffff : enemy.baseTint);
+      }
 
       this.updateEnemyAnimation(enemy);
     });
@@ -2548,14 +3193,17 @@ export class GameScene extends Phaser.Scene {
     const dy   = this.player.y - enemy.y;
     const dist = Math.hypot(dx, dy);
     const speed = 80 + (this.wave - 1) * 10;
-    // Drop through platform when player is below
     if (body.blocked.down && dy > 90) this.enemyDropThrough(enemy, body);
+    if (body.blocked.down && enemy.y < this.player.y - 50 && Math.abs(dx) < 160) {
+      this.enemyDropThrough(enemy, body);
+    }
+    const canWallJump = enemy.y >= this.player.y - 40;
     if (dist > 35) {
       body.setVelocityX((dx > 0 ? 1 : -1) * speed);
-      if ((body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-480);
+      if (canWallJump && (body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-320);
       enemy.moveTimer += delta;
-      if (enemy.moveTimer > 2000 && body.blocked.down && Math.abs(dy) > 80) {
-        body.setVelocityY(-500); enemy.moveTimer = 0;
+      if (canWallJump && enemy.moveTimer > 2000 && body.blocked.down && Math.abs(dy) > 80) {
+        body.setVelocityY(-340); enemy.moveTimer = 0;
       }
     } else {
       body.setVelocityX(0);
@@ -2566,16 +3214,18 @@ export class GameScene extends Phaser.Scene {
     const dx   = this.player.x - enemy.x;
     const dy   = this.player.y - enemy.y;
     const dist = Math.hypot(dx, dy);
-    // Ogre: slow, heavy, jumps less frequently
     const speed = Math.max(30, 45 + (this.wave - 1) * 5);
-    // Drop through platform when player is below
     if (body.blocked.down && dy > 90) this.enemyDropThrough(enemy, body);
+    if (body.blocked.down && enemy.y < this.player.y - 50 && Math.abs(dx) < 160) {
+      this.enemyDropThrough(enemy, body);
+    }
+    const canWallJump = enemy.y >= this.player.y - 40;
     if (dist > 45) {
       body.setVelocityX((dx > 0 ? 1 : -1) * speed);
-      if ((body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-380);
+      if (canWallJump && (body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-260);
       enemy.moveTimer += delta;
-      if (enemy.moveTimer > 3200 && body.blocked.down && Math.abs(dy) > 80) {
-        body.setVelocityY(-400); enemy.moveTimer = 0;
+      if (canWallJump && enemy.moveTimer > 3200 && body.blocked.down && Math.abs(dy) > 80) {
+        body.setVelocityY(-280); enemy.moveTimer = 0;
       }
     } else {
       body.setVelocityX(0);
@@ -2586,21 +3236,101 @@ export class GameScene extends Phaser.Scene {
     const dx   = this.player.x - enemy.x;
     const dy   = this.player.y - enemy.y;
     const dist = Math.hypot(dx, dy);
-    // Boss: slower than ogre, but relentless; occasional ground stomp (screen shake)
-    const speed = Math.max(25, 35 + (this.wave - 1) * 3);
-    if (body.blocked.down && dy > 90) this.enemyDropThrough(enemy, body);
+    const speed = Math.max(38, 52 + (this.wave - 1) * 4);
+
+    enemy.bossShockCd -= delta;
+    if (body.blocked.down && dy > 100) this.enemyDropThrough(enemy, body);
+    if (body.blocked.down && enemy.y < this.player.y - 55 && Math.abs(dx) < 180) {
+      this.enemyDropThrough(enemy, body);
+    }
+
+    const canWallJump = enemy.y >= this.player.y - 35;
     if (dist > 55) {
       body.setVelocityX((dx > 0 ? 1 : -1) * speed);
-      if ((body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-350);
+      if (canWallJump && (body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-200);
       enemy.moveTimer += delta;
-      // Ground stomp every ~4 seconds when on ground
-      if (enemy.moveTimer > 4000 && body.blocked.down) {
-        body.setVelocityY(-320);
+      if (enemy.moveTimer > 3500 && body.blocked.down) {
+        body.setVelocityY(-180);
         enemy.moveTimer = 0;
-        this.cameras.main.shake(120, 0.008);
+        this.cameras.main.shake(100, 0.007);
       }
     } else {
       body.setVelocityX(0);
+    }
+
+    if (this.gameMode !== 'pvp' && body.blocked.down && enemy.bossShockCd <= 0) {
+      enemy.bossShockCd = 5500 + this.wave * 120;
+      this.triggerBossShockwave(enemy);
+    }
+  }
+
+  /** Horde only: progress bar + label when boss shockwave is about to fire */
+  private updateBossShockWarning(): void {
+    const hide = (): void => {
+      this.bossShockWarnBg.setVisible(false);
+      this.bossShockWarnFill.setVisible(false);
+      this.bossShockWarnTxt.setVisible(false);
+    };
+    if (this.gameMode === 'pvp' || this.stats.health <= 0) {
+      hide();
+      return;
+    }
+    let boss: Enemy | null = null;
+    for (const obj of this.enemies.getChildren()) {
+      const e = obj as unknown as Enemy;
+      if (!e.isDead && e.active && e.enemyType === 'boss') {
+        boss = e;
+        break;
+      }
+    }
+    if (!boss) {
+      hide();
+      return;
+    }
+    const WARN_MS = 2000;
+    const cd = boss.bossShockCd;
+    if (cd > WARN_MS || cd <= 0) {
+      hide();
+      return;
+    }
+    const t = Phaser.Math.Clamp(1 - cd / WARN_MS, 0.04, 1);
+    this.bossShockWarnBg.setVisible(true);
+    this.bossShockWarnFill.setVisible(true);
+    this.bossShockWarnTxt.setVisible(true);
+    this.bossShockWarnFill.width = 200 * t;
+    const urgent = cd < 750;
+    const pulse = urgent ? 1 + Math.sin(this.time.now * 0.025) * 0.12 : 1;
+    this.bossShockWarnTxt.setScale(pulse);
+    this.bossShockWarnTxt.setColor(urgent ? '#ff5555' : '#ee88cc');
+  }
+
+  private triggerBossShockwave(enemy: Enemy): void {
+    if (this.gameMode === 'pvp') return;
+    this.playSound('sfx-boss-shockwave', { volume: 0.78, rate: 0.52 });
+    this.cameras.main.shake(280, 0.014);
+    this.cameras.main.flash(160, 120, 60, 200, false);
+    const r = 300;
+    const d = Phaser.Math.Distance.Between(this.player.x, this.player.y, enemy.x, enemy.y);
+    if (d > r || this.time.now < this.stats.invincibleUntil || this.stats.health <= 0) return;
+    const dmg = 28 + this.wave * 4;
+    this.stats.health = Math.max(0, this.stats.health - dmg);
+    this.stats.invincibleUntil = this.time.now + 700;
+    this.showDamageNumber(this.player.x, this.player.y - 50, dmg);
+    this.updateHealthBar();
+    this.playSound('sfx-player-damage', { volume: 0.55 });
+    this.cameras.main.shake(120, 0.009);
+    if (this.stats.health <= 0) this.gameOver();
+    for (let i = 0; i < 14; i++) {
+      const ang = (i / 14) * Math.PI * 2;
+      const ring = this.add.circle(enemy.x, enemy.y, 8, 0xcc66ff, 0.85).setDepth(120);
+      this.tweens.add({
+        targets: ring,
+        x: enemy.x + Math.cos(ang) * r * 0.9,
+        y: enemy.y + Math.sin(ang) * r * 0.9,
+        alpha: 0, scale: 0.2,
+        duration: 420, ease: 'Power2',
+        onComplete: () => ring.destroy(),
+      });
     }
   }
 
@@ -2609,27 +3339,26 @@ export class GameScene extends Phaser.Scene {
     const dy   = this.player.y - enemy.y;
     const dist = Math.hypot(dx, dy);
     const dir  = dx > 0 ? 1 : -1;
-    // Drop through platform when player is below
     if (body.blocked.down && dy > 90 && !enemy.isCharging) this.enemyDropThrough(enemy, body);
+    if (body.blocked.down && !enemy.isCharging && enemy.y < this.player.y - 50 && Math.abs(dx) < 160) {
+      this.enemyDropThrough(enemy, body);
+    }
+    const canWallJump = enemy.y >= this.player.y - 40;
 
     enemy.chargeTimer   -= delta;
     enemy.chargeCooldown -= delta;
 
     if (enemy.isCharging) {
-      // Maintain charge velocity; stop if blocked or close enough
       if (body.blocked.left || body.blocked.right || dist < 30) {
         enemy.isCharging    = false;
         enemy.chargeCooldown = Math.max(800, 2200 - this.wave * 80);
       }
-      // Jump over obstacles during charge
-      if ((body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-520);
+      if (canWallJump && (body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-350);
     } else {
-      // Normal fast walk; launch a charge if off cooldown and not too close
       const speed = 130 + (this.wave - 1) * 15;
       if (dist > 40) {
         body.setVelocityX(dir * speed);
-        if ((body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-500);
-        // Trigger a charge dash
+        if (canWallJump && (body.blocked.right || body.blocked.left) && body.blocked.down) body.setVelocityY(-340);
         if (enemy.chargeCooldown <= 0 && dist < 400 && dist > 80) {
           this.startBerserkerCharge(enemy, body, dir);
         }
@@ -2686,13 +3415,36 @@ export class GameScene extends Phaser.Scene {
     const type = supply.supplyType;
     const def  = SUPPLY_DEFS[type];
     this.stats.buffs.push(type);
+    let skipDefaultBuffPopup = false;
 
     switch (type) {
       case 'damage':
-        this.stats.damageMulti = Math.min(3.0, +(this.stats.damageMulti + 0.3).toFixed(1));
+        if (this.stats.damageMulti >= 3.0) {
+          const bonus = 350 + this.wave * 50;
+          this.score += bonus;
+          this.scoreText.setText(`Score: ${this.score}`);
+          skipDefaultBuffPopup = true;
+          this.showBuffPopup(supply.x, supply.y, 'damage', {
+            headline: '⚡ MAX DAMAGE',
+            sub:      `Capped — +${bonus} score`,
+          });
+        } else {
+          this.stats.damageMulti = Math.min(3.0, +(this.stats.damageMulti + 0.3).toFixed(1));
+        }
         break;
       case 'firerate':
-        this.stats.fireRateMulti = Math.min(3.0, +(this.stats.fireRateMulti + 0.3).toFixed(1));
+        if (this.stats.fireRateMulti >= 3.0) {
+          const bonus = 350 + this.wave * 50;
+          this.score += bonus;
+          this.scoreText.setText(`Score: ${this.score}`);
+          skipDefaultBuffPopup = true;
+          this.showBuffPopup(supply.x, supply.y, 'firerate', {
+            headline: '⚡ MAX FIRE RATE',
+            sub:      `Capped — +${bonus} score`,
+          });
+        } else {
+          this.stats.fireRateMulti = Math.min(3.0, +(this.stats.fireRateMulti + 0.3).toFixed(1));
+        }
         break;
       case 'health':
         this.stats.health = Math.min(this.stats.maxHealth, this.stats.health + 40);
@@ -2704,7 +3456,7 @@ export class GameScene extends Phaser.Scene {
         this.updateHealthBar();
         break;
       case 'triplejump':
-        this.stats.maxJumps = 3;
+        this.stats.maxJumps = Math.min(4, this.stats.maxJumps + 1);
         break;
       case 'ammo':
         // Refill reserve for ALL weapons; also auto-reload current if mag is empty
@@ -2719,9 +3471,8 @@ export class GameScene extends Phaser.Scene {
     this.updateWeaponUI();
     this.updateStatsPanel();
 
-    // Pickup effects + styled popup
     this.spawnPickupEffect(supply.x, supply.y, def.color);
-    this.showBuffPopup(supply.x, supply.y, type);
+    if (!skipDefaultBuffPopup) this.showBuffPopup(supply.x, supply.y, type);
     supply.destroy();
   }
 
@@ -2850,8 +3601,19 @@ export class GameScene extends Phaser.Scene {
     this.playSound('sfx-player-damage', { volume: 0.45 });
     this.updateHealthBar();
     this.updateStatsPanel();
+    // ── Knockback with Directional Influence (15%) ──
     const dx = this.player.x - enemy.x;
-    this.playerBody.setVelocity(dx > 0 ? 300 : -300, -250);
+    let kbX = dx > 0 ? 300 : -300;
+    let kbY = -250;
+    const left  = this.cursors.left.isDown  || this.wasd.left.isDown;
+    const right = this.cursors.right.isDown || this.wasd.right.isDown;
+    const up    = this.cursors.up.isDown    || this.wasd.up.isDown;
+    const down  = this.wasd.down.isDown     || this.cursors.down.isDown;
+    if (left)  kbX -= Math.abs(kbX) * 0.15;
+    if (right) kbX += Math.abs(kbX) * 0.15;
+    if (up)    kbY -= Math.abs(kbY) * 0.15;
+    if (down)  kbY += Math.abs(kbY) * 0.15;
+    this.playerBody.setVelocity(kbX, kbY);
     // Screen shake + red vignette flash on taking damage
     this.cameras.main.shake(190, 0.007);
     this.cameras.main.flash(120, 180, 0, 0, false);
@@ -2876,7 +3638,7 @@ export class GameScene extends Phaser.Scene {
     this.addPowerCharge(powerBonus);   // bonus power for finishing a kill
     this.playSound('sfx-enemy-death', { volume: 0.6 });
     this.spawnDeathEffect(enemy.x, enemy.y);
-    if (enemy.enemyType === 'boss') this.showAnnounce('👑 BOSS DEFEATED', '#aa55ff', 44);
+    if (enemy.enemyType === 'boss') this.showAnnounce('👑 BOSS DEFEATED', '#aa55ff', 48, 4200);
 
     // ── Kill streak tracking ──────────────────────────────────────────────
     const nowT = this.time.now;
@@ -2918,14 +3680,24 @@ export class GameScene extends Phaser.Scene {
     this.updateStatsPanel();
 
     const isBossWave = this.wave % 5 === 0;
-    this.showAnnounce(isBossWave ? 'BOSS WAVE' : `WAVE ${this.wave}`, isBossWave ? '#aa55ff' : '#ffffff', 52);
+    const spawnList  = this.buildWaveSpawnList(this.wave, true);
+    const runSpawns = (): void => {
+      spawnList.forEach((type, i) => {
+        this.time.delayedCall(i * 400, () => this.spawnEnemy(type));
+      });
+      this.time.delayedCall(600, () => this.spawnSupply());
+    };
 
-    const spawnList = this.buildWaveSpawnList(this.wave, true);
-    spawnList.forEach((type, i) => {
-      this.time.delayedCall(i * 400, () => this.spawnEnemy(type));
-    });
-    // Bonus supply on wave start
-    this.time.delayedCall(600, () => this.spawnSupply());
+    if (isBossWave) {
+      this.showAnnounce('⚠ BOSS APPROACHING ⚠', '#ff3366', 56, 2600);
+      this.time.delayedCall(2800, () => {
+        this.showAnnounce(`WAVE ${this.wave} — BOSS`, '#dd88ff', 50, 1600);
+        runSpawns();
+      });
+    } else {
+      this.showAnnounce(`WAVE ${this.wave}`, '#ffffff', 52);
+      runSpawns();
+    }
   }
 
   private buildWaveSpawnList(wave: number, includeBoss: boolean): EnemyType[] {
@@ -3038,8 +3810,10 @@ export class GameScene extends Phaser.Scene {
     g.circle.destroy();
     g.countText.destroy();
 
-    // ── Explosion camera shake ────────────────────────────────────────────
-    this.cameras.main.shake(320, 0.013);
+    // ── Explosion camera shake (scaled by distance to player) ──────────
+    const distToPlayer = Phaser.Math.Distance.Between(x, y, this.player.x, this.player.y);
+    const shakeFalloff = Phaser.Math.Clamp(1 - distToPlayer / 800, 0.15, 1);
+    this.cameras.main.shake(Math.round(320 * shakeFalloff), 0.013 * shakeFalloff);
 
     // ── Shockwave ring ──
     const ring = this.add.circle(x, y, 12, 0xff7700, 0.85).setDepth(60);
@@ -3112,7 +3886,7 @@ export class GameScene extends Phaser.Scene {
   private cleanupBullets(): void {
     this.bullets.getChildren().forEach(obj => {
       const b = (obj as Phaser.GameObjects.Rectangle).body as Phaser.Physics.Arcade.Body;
-      if (b && (b.x < -200 || b.x > this.GAME_W * 2 + 200 || b.y < -200 || b.y > this.GAME_H + 200)) {
+      if (b && (b.x < -200 || b.x > this.GAME_W * 2 + 200 || b.y < -200 || b.y > this.GAME_H + VOID_KILL_Y + 150)) {
         (obj as Phaser.GameObjects.Rectangle).destroy();
       }
     });
@@ -3121,7 +3895,7 @@ export class GameScene extends Phaser.Scene {
       const r = obj as Phaser.GameObjects.Image;
       const body = r.body as Phaser.Physics.Arcade.Body;
       if (!body) return;
-      if (body.x < -200 || body.x > this.GAME_W * 2 + 200 || body.y < -200 || body.y > this.GAME_H + 200) {
+      if (body.x < -200 || body.x > this.GAME_W * 2 + 200 || body.y < -200 || body.y > this.GAME_H + VOID_KILL_Y + 150) {
         r.destroy(); return;
       }
       r.setRotation(Math.atan2(body.velocity.y, body.velocity.x) + Math.PI / 2);
